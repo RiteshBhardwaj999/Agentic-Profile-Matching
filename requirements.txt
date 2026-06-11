@@ -1,0 +1,24 @@
+# Recruitment Matching System - MINIMAL Requirements
+# Install with: pip install -r requirements-minimal.txt
+# Python 3.10+
+
+# Core LangGraph and LangChain (REQUIRED)
+langchain>=0.1.0
+langgraph>=0.0.1
+langchain-anthropic>=0.1.0
+langchain-core>=0.1.0
+
+# Anthropic API (REQUIRED)
+anthropic>=0.7.0
+
+# Data Validation (REQUIRED)
+pydantic>=2.0.0
+
+# For PDF processing (OPTIONAL but recommended)
+PyPDF2>=3.0.1
+
+# For DOCX processing (OPTIONAL but recommended)
+python-docx>=0.8.11
+
+# For async operations (REQUIRED)
+aiofiles>=23.1.0

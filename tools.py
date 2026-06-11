@@ -1,0 +1,514 @@
+"""
+Tools for Recruitment Matching Agent
+Implements extraction, comparison, and analysis tools
+"""
+
+from typing import List, Dict, Any, Tuple
+from dataclasses import dataclass
+from enum import Enum
+import json
+import re
+from collections import Counter
+
+
+class SkillType(str, Enum):
+    """Categories of skills"""
+    TECHNICAL = "technical"
+    SOFT_SKILL = "soft_skill"
+    EXPERIENCE = "experience"
+    EDUCATION = "education"
+
+
+@dataclass
+class RequirementMatch:
+    """Result of matching a candidate against a requirement"""
+    requirement: str
+    match_found: bool
+    match_strength: float  # 0-1
+    evidence: List[str]  # Quotes from resume
+    requirement_type: SkillType
+
+
+class RequirementExtractor:
+    """
+    Part A: Extract must-have vs nice-to-have requirements from JD
+    """
+    
+    MUST_HAVE_KEYWORDS = {
+        "required", "must have", "essential", "mandatory",
+        "must be", "requirement", "will be responsible for"
+    }
+    
+    NICE_TO_HAVE_KEYWORDS = {
+        "nice to have", "preferred", "bonus", "ideal", "a plus",
+        "helpful", "advantage", "optional", "beneficial"
+    }
+    
+    SKILL_PATTERNS = {
+        "technical": [
+            r"(?:experience with|expertise in|knowledge of)\s+(.+?)(?:,|and|\.|$)",
+            r"(?:proficiency in|skilled in|familiar with)\s+(.+?)(?:,|and|\.|$)",
+        ],
+        "soft": [
+            r"(?:strong|excellent|demonstrated)\s+(.+?)\s+(?:skills|abilities)(?:,|and|\.|$)",
+            r"(?:ability to|capable of|proven)\s+(.+?)(?:,|and|\.|$)",
+        ],
+        "experience": [
+            r"(\d+)\+?\s+years?\s+(?:of\s+)?(?:experience|background|expertise)(?:\s+in)?",
+        ]
+    }
+    
+    @staticmethod
+    def extract_requirements(job_description: str) -> Dict[str, Any]:
+        """
+        Parse job description into structured requirements
+        
+        Args:
+            job_description: Full JD text
+        
+        Returns:
+            Dictionary with must_haves, nice_to_haves, and metadata
+        """
+        extractor = RequirementExtractor()
+        sentences = job_description.split('.')
+        
+        must_haves = []
+        nice_to_haves = []
+        
+        for sentence in sentences:
+            sentence_lower = sentence.lower().strip()
+            
+            if any(kw in sentence_lower for kw in RequirementExtractor.MUST_HAVE_KEYWORDS):
+                req = extractor._parse_requirement(sentence, "must_have")
+                if req:
+                    must_haves.append(req)
+            
+            elif any(kw in sentence_lower for kw in RequirementExtractor.NICE_TO_HAVE_KEYWORDS):
+                req = extractor._parse_requirement(sentence, "nice_to_have")
+                if req:
+                    nice_to_haves.append(req)
+        
+        # Extract experience level
+        exp_match = re.search(r"(\d+)\+?\s+years?", job_description)
+        seniority_years = int(exp_match.group(1)) if exp_match else 0
+        
+        return {
+            "must_haves": must_haves,
+            "nice_to_haves": nice_to_haves,
+            "seniority_years": seniority_years,
+            "total_requirements": len(must_haves) + len(nice_to_haves),
+            "raw_jd": job_description
+        }
+    
+    @staticmethod
+    def _parse_requirement(sentence: str, importance: str) -> Dict[str, Any] | None:
+        """Parse individual requirement from sentence"""
+        sentence = sentence.strip()
+        if len(sentence) < 10:
+            return None
+        
+        return {
+            "text": sentence,
+            "importance": importance,
+            "skill_types": RequirementExtractor._detect_skill_types(sentence),
+            "keywords": RequirementExtractor._extract_keywords(sentence)
+        }
+    
+    @staticmethod
+    def _detect_skill_types(text: str) -> List[str]:
+        """Detect what types of skills this requirement involves"""
+        types = []
+        text_lower = text.lower()
+        
+        if any(tech in text_lower for tech in [
+            "python", "java", "javascript", "sql", "api", "cloud", "aws",
+            "react", "django", "kubernetes", "docker", "git", "code"
+        ]):
+            types.append(SkillType.TECHNICAL.value)
+        
+        if any(soft in text_lower for soft in [
+            "communication", "leadership", "teamwork", "problem solving",
+            "analytical", "attention to detail", "collaboration", "time management"
+        ]):
+            types.append(SkillType.SOFT_SKILL.value)
+        
+        if any(exp in text_lower for exp in ["years", "experience", "background"]):
+            types.append(SkillType.EXPERIENCE.value)
+        
+        if any(edu in text_lower for edu in [
+            "degree", "bachelor", "master", "phd", "certification", "diploma"
+        ]):
+            types.append(SkillType.EDUCATION.value)
+        
+        return types if types else ["general"]
+    
+    @staticmethod
+    def _extract_keywords(text: str) -> List[str]:
+        """Extract key terms from requirement text"""
+        # Remove common words
+        stop_words = {
+            "the", "a", "an", "and", "or", "is", "are", "in", "of", "with",
+            "to", "be", "have", "has", "will", "must", "should", "required"
+        }
+        
+        words = re.findall(r'\b\w+\b', text.lower())
+        return [w for w in words if w not in stop_words and len(w) > 2]
+
+
+class CandidateScorer:
+    """
+    Score and rank candidates against requirements
+    """
+    
+    @staticmethod
+    def score_candidate(
+        resume_text: str,
+        requirements: Dict[str, Any],
+        candidate_id: str,
+        candidate_name: str
+    ) -> Dict[str, Any]:
+        """
+        Score a candidate against job requirements
+        
+        Args:
+            resume_text: Full resume text
+            requirements: Parsed requirements dict
+            candidate_id: Unique candidate identifier
+            candidate_name: Candidate's name
+        
+        Returns:
+            Scored candidate dict with match percentages
+        """
+        scorer = CandidateScorer()
+        
+        # Score against must-haves (weighted more heavily)
+        must_have_matches = []
+        for req in requirements.get("must_haves", []):
+            match_strength = scorer._calculate_match_strength(resume_text, req)
+            must_have_matches.append(match_strength)
+        
+        # Score against nice-to-haves
+        nice_to_have_matches = []
+        for req in requirements.get("nice_haves", []):
+            match_strength = scorer._calculate_match_strength(resume_text, req)
+            nice_to_have_matches.append(match_strength)
+        
+        # Calculate weighted score
+        must_have_avg = sum(must_have_matches) / len(must_have_matches) if must_have_matches else 0
+        nice_to_have_avg = sum(nice_to_have_matches) / len(nice_to_have_matches) if nice_to_have_matches else 0
+        
+        # Must-haves worth 70%, nice-to-haves worth 30%
+        overall_score = (must_have_avg * 0.7 + nice_to_have_avg * 0.3) * 100
+        
+        # Extract strengths and gaps
+        strengths, gaps = scorer._identify_strengths_and_gaps(
+            resume_text,
+            requirements,
+            must_have_matches,
+            nice_to_have_matches
+        )
+        
+        return {
+            "candidate_id": candidate_id,
+            "name": candidate_name,
+            "overall_score": round(overall_score, 1),
+            "must_have_match": round(must_have_avg * 100, 1),
+            "nice_to_have_match": round(nice_to_have_avg * 100, 1),
+            "strengths": strengths,
+            "gaps": gaps,
+            "match_details": {
+                "must_have_matches": must_have_matches,
+                "nice_to_have_matches": nice_to_have_matches
+            }
+        }
+    
+    @staticmethod
+    def _calculate_match_strength(resume_text: str, requirement: Dict[str, Any]) -> float:
+        """
+        Calculate how well a resume matches a requirement
+        Returns: 0-1 score
+        """
+        resume_lower = resume_text.lower()
+        req_text = requirement.get("text", "").lower()
+        keywords = requirement.get("keywords", [])
+        
+        # Find keyword matches
+        matched_keywords = sum(1 for kw in keywords if kw in resume_lower)
+        keyword_score = matched_keywords / max(len(keywords), 1) if keywords else 0
+        
+        # Find exact or close phrase matches
+        phrase_score = 0
+        if any(phrase in resume_lower for phrase in req_text.split()[:5]):
+            phrase_score = 0.5
+        
+        # Weight toward keywords (they're more specific)
+        return min(1.0, keyword_score * 0.7 + phrase_score * 0.3)
+    
+    @staticmethod
+    def _identify_strengths_and_gaps(
+        resume_text: str,
+        requirements: Dict[str, Any],
+        must_have_scores: List[float],
+        nice_to_have_scores: List[float]
+    ) -> Tuple[List[str], List[str]]:
+        """Extract candidate strengths and gaps"""
+        strengths = []
+        gaps = []
+        
+        # Identify strong matches
+        for i, score in enumerate(must_have_scores):
+            if score > 0.8:
+                req = requirements["must_haves"][i]
+                strengths.append(f"Strong match for: {req['text'][:50]}...")
+        
+        # Identify gaps
+        for i, score in enumerate(must_have_scores):
+            if score < 0.4:
+                req = requirements["must_haves"][i]
+                gaps.append(f"Gap in: {req['text'][:50]}...")
+        
+        return strengths, gaps
+
+
+class CandidateComparator:
+    """
+    Part A: Compare multiple candidates head-to-head
+    """
+    
+    @staticmethod
+    def compare_candidates(
+        candidate_scores: List[Dict[str, Any]],
+        requirements: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        Generate head-to-head comparison matrix
+        
+        Args:
+            candidate_scores: List of scored candidate dicts
+            requirements: Job requirements
+        
+        Returns:
+            Comparison analysis
+        """
+        if not candidate_scores:
+            return {"error": "No candidates to compare"}
+        
+        # Create comparison matrix
+        comparison_matrix = {
+            "candidates": [],
+            "overall_scores": [],
+            "must_have_scores": [],
+            "nice_to_have_scores": [],
+        }
+        
+        for candidate in sorted(candidate_scores, key=lambda x: x["overall_score"], reverse=True):
+            comparison_matrix["candidates"].append(candidate["name"])
+            comparison_matrix["overall_scores"].append(candidate["overall_score"])
+            comparison_matrix["must_have_scores"].append(candidate["must_have_match"])
+            comparison_matrix["nice_to_have_scores"].append(candidate["nice_to_have_match"])
+        
+        # Identify winner and runner-ups
+        top_candidate = candidate_scores[0]
+        
+        comparison_summary = {
+            "comparison_matrix": comparison_matrix,
+            "top_candidate": {
+                "name": top_candidate["name"],
+                "score": top_candidate["overall_score"],
+                "strengths": top_candidate["strengths"]
+            },
+            "recommendation": f"Strong recommendation for {top_candidate['name']} with {top_candidate['overall_score']}% match"
+        }
+        
+        return comparison_summary
+
+
+class InterviewQuestionGenerator:
+    """
+    Part A: Generate targeted screening questions for candidates
+    """
+    
+    QUESTION_TEMPLATES = {
+        "technical": [
+            "Tell us about your most challenging technical project and how you solved it.",
+            "Describe your experience with [{skill}]. What projects have you worked on?",
+            "Walk us through how you would approach [{task}].",
+            "What's your experience with [{technology}] and what did you build with it?"
+        ],
+        "behavioral": [
+            "Tell us about a time you had to learn a new technology quickly. How did you approach it?",
+            "Describe a situation where you had to collaborate with team members on a complex project.",
+            "Tell us about a time you faced a challenging problem. How did you solve it?",
+            "Describe your experience working on teams with different skill levels."
+        ],
+        "experience": [
+            "What attracted you to this role and our company?",
+            "Where do you see your career in [{years}] years?",
+            "What's your experience with [{requirement}]?",
+            "How would you approach the responsibilities outlined for this role?"
+        ]
+    }
+    
+    @staticmethod
+    def generate_questions(
+        candidate_name: str,
+        resume_text: str,
+        requirements: Dict[str, Any]
+    ) -> List[str]:
+        """
+        Generate targeted interview questions based on candidate and role
+        
+        Args:
+            candidate_name: Candidate's name
+            resume_text: Full resume text
+            requirements: Job requirements
+        
+        Returns:
+            List of targeted questions
+        """
+        generator = InterviewQuestionGenerator()
+        questions = []
+        
+        # Add technical questions based on must-haves
+        for req in requirements.get("must_haves", [])[:3]:
+            skills = generator._extract_skills(req.get("text", ""))
+            for skill in skills[:2]:
+                q = generator._customize_question(
+                    "technical",
+                    skill,
+                    candidate_name
+                )
+                questions.append(q)
+        
+        # Add behavioral questions
+        for _ in range(2):
+            q = generator._get_random_question("behavioral", candidate_name)
+            questions.append(q)
+        
+        # Add role-specific questions
+        for _ in range(1):
+            q = generator._get_random_question("experience", candidate_name)
+            questions.append(q)
+        
+        return questions[:5]  # Return top 5 questions
+    
+    @staticmethod
+    def _extract_skills(text: str) -> List[str]:
+        """Extract skill names from text"""
+        # Simple extraction - would be enhanced in production
+        words = text.split()
+        return [w for w in words if len(w) > 3][:3]
+    
+    @staticmethod
+    def _customize_question(question_type: str, skill: str, candidate: str) -> str:
+        """Customize question template with specific skill"""
+        templates = InterviewQuestionGenerator.QUESTION_TEMPLATES.get(question_type, [])
+        if templates:
+            template = templates[0]
+            return template.replace("[{skill}]", skill).replace("[{candidate}]", candidate)
+        return "Tell us more about your experience."
+    
+    @staticmethod
+    def _get_random_question(question_type: str, candidate: str) -> str:
+        """Get a question template of given type"""
+        templates = InterviewQuestionGenerator.QUESTION_TEMPLATES.get(question_type, [])
+        return templates[-1] if templates else "Tell us about your experience."
+
+
+class MatchReportGenerator:
+    """
+    Part C: Generate detailed explainability reports
+    Highlight strengths, gaps, and improvement suggestions
+    """
+    
+    @staticmethod
+    def generate_report(
+        candidate_score: Dict[str, Any],
+        requirements: Dict[str, Any],
+        resume_text: str
+    ) -> str:
+        """
+        Generate detailed match report
+        
+        Args:
+            candidate_score: Scored candidate dictionary
+            requirements: Job requirements
+            resume_text: Full resume text
+        
+        Returns:
+            Formatted report as string
+        """
+        report = f"""
+╔══════════════════════════════════════════════════════════════════════╗
+║                    CANDIDATE MATCH REPORT                            ║
+╚══════════════════════════════════════════════════════════════════════╝
+
+CANDIDATE: {candidate_score['name']}
+OVERALL MATCH SCORE: {candidate_score['overall_score']:.1f}%
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+📊 MATCH BREAKDOWN:
+   • Must-Have Requirements:  {candidate_score['must_have_match']:.1f}%
+   • Nice-to-Have Skills:     {candidate_score['nice_to_have_match']:.1f}%
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+✅ STRENGTHS ({len(candidate_score['strengths'])} identified):
+"""
+        for strength in candidate_score['strengths']:
+            report += f"   • {strength}\n"
+        
+        report += f"""
+⚠️  GAPS ({len(candidate_score['gaps'])} identified):
+"""
+        for gap in candidate_score['gaps']:
+            report += f"   • {gap}\n"
+        
+        report += f"""
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🎯 RECOMMENDATION:
+"""
+        
+        score = candidate_score['overall_score']
+        if score >= 85:
+            recommendation = "🌟 STRONG HIRE - Excellent fit for the role"
+        elif score >= 70:
+            recommendation = "✓ GOOD CANDIDATE - Meets most requirements, consider for next round"
+        elif score >= 55:
+            recommendation = "⚠️  POSSIBLE CANDIDATE - Some gaps but worth further evaluation"
+        else:
+            recommendation = "✗ NOT RECOMMENDED - Too many gaps in critical areas"
+        
+        report += f"   {recommendation}\n"
+        
+        report += f"""
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+💡 IMPROVEMENT SUGGESTIONS FOR BORDERLINE CANDIDATES:
+"""
+        if 50 < score < 75:
+            report += """   • Prioritize filling identified gaps in must-have skills
+   • Consider mentoring/training opportunities
+   • Evaluate growth potential and learning capacity
+   • Assess cultural fit and team dynamics
+"""
+        else:
+            report += "   • Candidate is either strong or weak - no intermediate suggestions needed\n"
+        
+        report += """
+╚══════════════════════════════════════════════════════════════════════╝
+"""
+        
+        return report
+
+
+if __name__ == "__main__":
+    print("Recruitment Matching Tools loaded successfully")
+    print("Available tools:")
+    print("  - RequirementExtractor: Parse JD into requirements")
+    print("  - CandidateScorer: Score candidates against requirements")
+    print("  - CandidateComparator: Compare multiple candidates")
+    print("  - InterviewQuestionGenerator: Generate screening questions")
+    print("  - MatchReportGenerator: Generate detailed match reports")
