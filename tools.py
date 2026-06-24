@@ -61,37 +61,106 @@ class RequirementExtractor:
     @staticmethod
     def extract_requirements(job_description: str) -> Dict[str, Any]:
         """
-        Parse job description into structured requirements
-        
+        Parse job description into structured requirements.
+
+        Handles two common JD formats:
+        1. Section-based: a section header (e.g. "REQUIRED SKILLS:") followed by
+           bullet-point lines — all lines in that section are must-haves.
+        2. Inline keywords: any sentence/line that contains words like "required",
+           "preferred", etc. is classified individually.
+
         Args:
             job_description: Full JD text
-        
+
         Returns:
             Dictionary with must_haves, nice_to_haves, and metadata
         """
         extractor = RequirementExtractor()
-        sentences = job_description.split('.')
-        
-        must_haves = []
-        nice_to_haves = []
-        
-        for sentence in sentences:
-            sentence_lower = sentence.lower().strip()
-            
-            if any(kw in sentence_lower for kw in RequirementExtractor.MUST_HAVE_KEYWORDS):
-                req = extractor._parse_requirement(sentence, "must_have")
+        must_haves: List[Dict[str, Any]] = []
+        nice_to_haves: List[Dict[str, Any]] = []
+
+        # ── Section-based extraction ──────────────────────────────────────────
+        # Detect section headers and classify their child lines.
+        MUST_HAVE_SECTION_HEADERS = {
+            "required", "must have", "requirements", "mandatory",
+            "essential", "qualifications", "minimum qualifications",
+            "required skills", "you must have", "what you bring"
+        }
+        NICE_TO_HAVE_SECTION_HEADERS = {
+            "nice to have", "nice-to-have", "preferred", "bonus", "ideal",
+            "a plus", "good to have", "additional", "optional skills",
+            "preferred skills", "desirable"
+        }
+
+        lines = job_description.splitlines()
+        current_section: str = "unknown"  # "must" | "nice" | "other" | "unknown"
+
+        for line in lines:
+            stripped = line.strip().rstrip(':').rstrip('(Must Have)').strip()
+            lower = stripped.lower()
+
+            # Detect section header (short line, no leading dash/bullet)
+            is_bullet = stripped.startswith(('-', '*', '•', '–'))
+            is_header = (
+                not is_bullet
+                and len(stripped) < 80
+                and any(kw in lower for kw in
+                        MUST_HAVE_SECTION_HEADERS | NICE_TO_HAVE_SECTION_HEADERS)
+            )
+
+            if is_header:
+                if any(kw in lower for kw in MUST_HAVE_SECTION_HEADERS):
+                    current_section = "must"
+                elif any(kw in lower for kw in NICE_TO_HAVE_SECTION_HEADERS):
+                    current_section = "nice"
+                else:
+                    current_section = "other"
+                continue  # Don't parse the header line itself as a requirement
+
+            # Reset section on blank lines followed by new non-bullet content
+            if not stripped:
+                continue
+
+            # Parse bullet points within a known section
+            if is_bullet and current_section in ("must", "nice"):
+                content = re.sub(r'^[-*•–]\s*', '', stripped)
+                importance = "must_have" if current_section == "must" else "nice_to_have"
+                req = extractor._parse_requirement(content, importance)
                 if req:
+                    if current_section == "must":
+                        must_haves.append(req)
+                    else:
+                        nice_to_haves.append(req)
+                continue
+
+            # ── Inline keyword extraction (fallback for non-section JDs) ──────
+            lower_full = line.lower()
+            if any(kw in lower_full for kw in RequirementExtractor.MUST_HAVE_KEYWORDS):
+                req = extractor._parse_requirement(stripped, "must_have")
+                if req and req not in must_haves:
                     must_haves.append(req)
-            
-            elif any(kw in sentence_lower for kw in RequirementExtractor.NICE_TO_HAVE_KEYWORDS):
-                req = extractor._parse_requirement(sentence, "nice_to_have")
-                if req:
+            elif any(kw in lower_full for kw in RequirementExtractor.NICE_TO_HAVE_KEYWORDS):
+                req = extractor._parse_requirement(stripped, "nice_to_have")
+                if req and req not in nice_to_haves:
                     nice_to_haves.append(req)
-        
-        # Extract experience level
+
+        # ── Fallback: sentence-based split (for paragraph-style JDs) ─────────
+        if not must_haves and not nice_to_haves:
+            for sentence in job_description.split('.'):
+                s_lower = sentence.lower().strip()
+                if any(kw in s_lower for kw in RequirementExtractor.MUST_HAVE_KEYWORDS):
+                    req = extractor._parse_requirement(sentence.strip(), "must_have")
+                    if req:
+                        must_haves.append(req)
+                elif any(kw in s_lower for kw in RequirementExtractor.NICE_TO_HAVE_KEYWORDS):
+                    req = extractor._parse_requirement(sentence.strip(), "nice_to_have")
+                    if req:
+                        nice_to_haves.append(req)
+
+        # Extract seniority years from the full JD text
         exp_match = re.search(r"(\d+)\+?\s+years?", job_description)
         seniority_years = int(exp_match.group(1)) if exp_match else 0
-        
+
         return {
             "must_haves": must_haves,
             "nice_to_haves": nice_to_haves,
@@ -189,7 +258,7 @@ class CandidateScorer:
         
         # Score against nice-to-haves
         nice_to_have_matches = []
-        for req in requirements.get("nice_haves", []):
+        for req in requirements.get("nice_to_haves", []):
             match_strength = scorer._calculate_match_strength(resume_text, req)
             nice_to_have_matches.append(match_strength)
         

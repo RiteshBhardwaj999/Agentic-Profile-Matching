@@ -297,20 +297,26 @@ class InteractiveRecrutionDemo:
         """Score candidates against requirements"""
         print("\n⭐ SCORE CANDIDATES (Part A)")
         print("-" * 50)
-        
+
         if not self.current_jd or not self.current_resumes:
             print("❌ Please load JD and resumes first")
             return
-        
+
         if not self.current_requirements:
             self.extract_requirements()
-        
+
         print(f"Scoring {len(self.current_resumes)} candidates...")
-        
+
         self.candidate_scores = []
         for candidate_id, resume_text in self.current_resumes.items():
-            # Extract name from resume
-            name_match = resume_text.split('\n')[0].strip().upper()
+            # Extract name from the first non-empty line of the resume
+            name_match = ""
+            for line in resume_text.strip().split('\n'):
+                line = line.strip()
+                if line:
+                    name_match = line.upper()
+                    break
+            name_match = name_match or candidate_id
             score = CandidateScorer.score_candidate(
                 resume_text,
                 self.current_requirements,
@@ -318,10 +324,17 @@ class InteractiveRecrutionDemo:
                 name_match
             )
             self.candidate_scores.append(score)
-        
+
         # Sort by overall score
         self.candidate_scores.sort(key=lambda x: x['overall_score'], reverse=True)
-        
+
+        # Update conversational matcher context so Part B queries use real data
+        self.matcher.set_context(
+            self.current_requirements,
+            self.candidate_scores,
+            self.current_resumes
+        )
+
         print("\n✅ Scoring complete:\n")
         print(ComparisonFormatter.format_comparison_table(self.candidate_scores))
     
