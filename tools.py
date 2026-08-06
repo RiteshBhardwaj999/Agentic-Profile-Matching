@@ -358,22 +358,39 @@ class CandidateScorer:
         must_have_scores: List[float],
         nice_to_have_scores: List[float]
     ) -> Tuple[List[str], List[str]]:
-        """Extract candidate strengths and gaps"""
-        strengths = []
-        gaps = []
-        
-        # Identify strong matches
+        """
+        Extract candidate strengths and gaps.
+
+        Thresholds are tuned to the keyword-fraction scoring scale (0-1), where a
+        per-requirement score above ~0.6 is a solid match. The old bar of 0.8 was
+        almost never cleared, so even top candidates reported no strengths.
+        """
+        STRONG = 0.6   # solid match
+        GAP = 0.34     # clearly unmet
+
+        must_haves = requirements.get("must_haves", [])
+        strengths: List[str] = []
+        gaps: List[str] = []
+
+        # Solid must-have matches
         for i, score in enumerate(must_have_scores):
-            if score > 0.8:
-                req = requirements["must_haves"][i]
-                strengths.append(f"Strong match for: {req['text'][:50]}...")
-        
-        # Identify gaps
+            if i < len(must_haves) and score >= STRONG:
+                strengths.append(f"Strong match for: {must_haves[i]['text'][:60]}")
+
+        # Fallback: if nothing cleared the bar, surface the best partial match(es)
+        # so a leading candidate still shows why they ranked well.
+        if not strengths and must_have_scores:
+            best = sorted(range(len(must_have_scores)),
+                          key=lambda i: must_have_scores[i], reverse=True)
+            for i in best[:2]:
+                if must_have_scores[i] > 0 and i < len(must_haves):
+                    strengths.append(f"Partial match for: {must_haves[i]['text'][:60]}")
+
+        # Clearly unmet must-haves
         for i, score in enumerate(must_have_scores):
-            if score < 0.4:
-                req = requirements["must_haves"][i]
-                gaps.append(f"Gap in: {req['text'][:50]}...")
-        
+            if i < len(must_haves) and score < GAP:
+                gaps.append(f"Gap in: {must_haves[i]['text'][:60]}")
+
         return strengths, gaps
 
 
@@ -404,12 +421,16 @@ class CandidateComparator:
         # rather than assuming the caller passed a pre-sorted list.
         ranked = sorted(candidate_scores, key=lambda x: x["overall_score"], reverse=True)
 
-        # Create comparison matrix
+        # Create comparison matrix. Include the experience column so the ranking
+        # is explainable: overall_score blends must-have (60%), nice-to-have (20%)
+        # and experience (20%), so a candidate can lead on overall while trailing
+        # on the must/nice columns — the experience column shows why.
         comparison_matrix = {
             "candidates": [],
             "overall_scores": [],
             "must_have_scores": [],
             "nice_to_have_scores": [],
+            "experience_scores": [],
         }
 
         for candidate in ranked:
@@ -417,20 +438,40 @@ class CandidateComparator:
             comparison_matrix["overall_scores"].append(candidate["overall_score"])
             comparison_matrix["must_have_scores"].append(candidate["must_have_match"])
             comparison_matrix["nice_to_have_scores"].append(candidate["nice_to_have_match"])
+            comparison_matrix["experience_scores"].append(candidate.get("experience_match", 0))
 
         # Identify winner and runner-ups
         top_candidate = ranked[0]
-        
+        top_score = top_candidate["overall_score"]
+        top_name = top_candidate["name"]
+
+        # Recommendation reflects the actual score tier rather than always claiming
+        # a "strong" match (50% is not a strong recommendation).
+        if top_score >= 85:
+            recommendation = f"Strong recommendation for {top_name} ({top_score}% match)"
+        elif top_score >= 70:
+            recommendation = f"{top_name} is a good fit ({top_score}% match)"
+        elif top_score >= 55:
+            recommendation = f"{top_name} is a possible fit with some gaps ({top_score}% match)"
+        else:
+            recommendation = (
+                f"{top_name} is the strongest of this set ({top_score}% match), "
+                f"but no candidate closely meets the requirements"
+            )
+
         comparison_summary = {
             "comparison_matrix": comparison_matrix,
             "top_candidate": {
-                "name": top_candidate["name"],
-                "score": top_candidate["overall_score"],
-                "strengths": top_candidate["strengths"]
+                "name": top_name,
+                "score": top_score,
+                "must_have_match": top_candidate["must_have_match"],
+                "nice_to_have_match": top_candidate["nice_to_have_match"],
+                "experience_match": top_candidate.get("experience_match", 0),
+                "strengths": top_candidate["strengths"],
             },
-            "recommendation": f"Strong recommendation for {top_candidate['name']} with {top_candidate['overall_score']}% match"
+            "recommendation": recommendation,
         }
-        
+
         return comparison_summary
 
 

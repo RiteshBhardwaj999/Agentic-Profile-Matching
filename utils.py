@@ -441,17 +441,20 @@ class ComparisonFormatter:
         """Format candidates as a comparison table"""
         table = "CANDIDATE COMPARISON\n"
         table += "=" * 100 + "\n"
-        table += f"{'Name':<20} | {'Match %':<10} | {'Must-Have':<12} | {'Nice-to-Have':<12}\n"
+        table += (f"{'Name':<20} | {'Match %':<10} | {'Must-Have':<12} | "
+                  f"{'Nice-to-Have':<12} | {'Experience':<10}\n")
         table += "-" * 100 + "\n"
-        
+
         for candidate in sorted(candidates, key=lambda x: x.get("overall_score", 0), reverse=True):
             name = candidate.get("name", "Unknown")[:20]
             score = candidate.get("overall_score", 0)
             must = candidate.get("must_have_match", 0)
             nice = candidate.get("nice_to_have_match", 0)
-            
-            table += f"{name:<20} | {score:>8.1f}% | {must:>10.1f}% | {nice:>10.1f}%\n"
-        
+            exp = candidate.get("experience_match", 0)
+
+            table += (f"{name:<20} | {score:>8.1f}% | {must:>10.1f}% | "
+                      f"{nice:>10.1f}% | {exp:>8.1f}%\n")
+
         return table
     
     @staticmethod
@@ -481,6 +484,10 @@ Key Differences:
   Nice-to-Have Match:
     {name1}: {candidate1.get('nice_to_have_match', 0):.1f}%
     {name2}: {candidate2.get('nice_to_have_match', 0):.1f}%
+
+  Experience Match:
+    {name1}: {candidate1.get('experience_match', 0):.1f}%
+    {name2}: {candidate2.get('experience_match', 0):.1f}%
 
 Strengths of {name1}:
 """
