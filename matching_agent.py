@@ -400,45 +400,42 @@ class RecruitmentMatchingAgent:
 
     def _multi_round_screening_node(self, state: AgentState) -> Dict[str, Any]:
         """
-        Part C: Multi-Round Screening
-        - Initial  → select top 10
-        - Deep     → deep-analyse top 5
-        - Final    → produce hire/no-hire for top 3
+        Part C: Multi-Round Screening — runs all three rounds in one pass, with
+        each round narrowing the *survivors* of the previous round (not re-slicing
+        the full pool). The graph visits this node once per run, so doing the
+        rounds sequentially here is what actually produces final_recommendations.
+        - Round 1 (Initial): full pool → top 10
+        - Round 2 (Deep):    round-1 survivors → top 5
+        - Round 3 (Final):   round-2 survivors → top 3 with hire verdicts
         """
         shortlist = state.get("shortlist", [])
-        round_val = state.get("current_screening_round", ScreeningRound.INITIAL.value)
 
-        updates: Dict[str, Any] = {}
-        log_entry = ""
+        initial = shortlist[:10]
+        deep = initial[:5]
 
-        if round_val == ScreeningRound.INITIAL.value:
-            top10 = shortlist[:10]
-            updates["initial_screening"] = top10
-            updates["current_screening_round"] = ScreeningRound.DEEP_ANALYSIS.value
-            log_entry = f"🎯 Round 1 (Initial): Selected top {len(top10)} candidates."
+        final_recs: List[Dict[str, Any]] = []
+        for c in deep[:3]:
+            score = c["overall_score"]
+            verdict = (
+                "STRONG HIRE" if score >= 85
+                else "GOOD FIT" if score >= 70
+                else "CONSIDER"
+            )
+            final_recs.append({**c, "hire_verdict": verdict})
 
-        elif round_val == ScreeningRound.DEEP_ANALYSIS.value:
-            top5 = shortlist[:5]
-            updates["deep_analysis_results"] = top5
-            updates["current_screening_round"] = ScreeningRound.FINAL.value
-            log_entry = f"🔬 Round 2 (Deep Analysis): Analysed top {len(top5)} candidates in detail."
+        logs = [
+            f"🎯 Round 1 (Initial): {len(initial)} of {len(shortlist)} candidates advanced.",
+            f"🔬 Round 2 (Deep Analysis): narrowed to top {len(deep)} for detailed review.",
+            f"✅ Round 3 (Final): hire/no-hire verdicts for top {len(final_recs)} candidates.",
+        ]
 
-        elif round_val == ScreeningRound.FINAL.value:
-            top3 = shortlist[:3]
-            final_recs = []
-            for c in top3:
-                score = c["overall_score"]
-                verdict = (
-                    "STRONG HIRE" if score >= 85
-                    else "GOOD FIT" if score >= 70
-                    else "CONSIDER"
-                )
-                final_recs.append({**c, "hire_verdict": verdict})
-            updates["final_recommendations"] = final_recs
-            log_entry = f"✅ Round 3 (Final): Hire/no-hire verdict for top {len(final_recs)} candidates."
-
-        updates["explanation_log"] = state["explanation_log"] + [log_entry]
-        return updates
+        return {
+            "initial_screening": initial,
+            "deep_analysis_results": deep,
+            "final_recommendations": final_recs,
+            "current_screening_round": ScreeningRound.FINAL.value,
+            "explanation_log": state["explanation_log"] + logs,
+        }
 
     def _human_feedback_node(self, state: AgentState) -> Dict[str, Any]:
         """Process human feedback and flag re-ranking if criteria changed."""
@@ -680,40 +677,112 @@ class ConversationalMatcher:
 
     def _handle_refine_query(self, query: str) -> str:
         """
-        Parse refinement request and store updated criteria.
-        Next call to handle_search_query / compare will use updated weights.
+        Parse a refinement request, actually mutate the active requirements,
+        re-score every candidate, and report how the ranking changed.
+
+        Previously this only echoed a message without re-ranking; now it
+        updates ``self._requirements`` / ``self._candidate_scores`` so later
+        search/compare/explain queries see the refined ranking too.
         """
-        q_lower = query.lower()
-
-        # Simple heuristic: detect skill mentions after action words
         import re
-        skill_match = re.search(
-            r"(?:prioritize|focus on|add|weight|more)\s+([a-z\s\+#\.]+?)(?:\s+over|\s+less|\s*$)",
-            q_lower
+        from tools import CandidateScorer
+
+        if not self._resumes or not self._candidate_scores:
+            return "❌ No candidates scored yet. Please run the matching workflow first."
+
+        q_lower = query.lower()
+        # Allow /, (), +, #, ., - inside the captured skill phrase so inputs like
+        # "cloud experience (AWS/Azure/GCP)" survive; we re-tokenize afterwards.
+        skill_class = r"[a-z0-9\s\+#\./()\-]"
+        boost_match = re.search(
+            rf"(?:prioritize|focus on|add|weight|more)\s+({skill_class}+?)"
+            rf"(?:\s+over\b|\s+as\b|\s+less\b|\s*$)",
+            q_lower,
         )
-        deprioritize_match = re.search(
-            r"(?:remove|less|deprioritize|ignore)\s+([a-z\s\+#\.]+?)(?:\s+|$)",
-            q_lower
+        drop_match = re.search(
+            rf"(?:remove|less|deprioritize|ignore|drop)\s+({skill_class}+?)"
+            rf"(?:\s+from\b|\s+and\b|\s*$)",
+            q_lower,
         )
 
-        notes = []
-        if skill_match:
-            skill = skill_match.group(1).strip()
-            notes.append(f"  • Boosting importance of: '{skill}'")
-        if deprioritize_match:
-            skill = deprioritize_match.group(1).strip()
-            notes.append(f"  • Reducing importance of: '{skill}'")
+        def tokens(text: str) -> List[str]:
+            return [w for w in re.findall(r"[a-z0-9\+#\.]+", text) if len(w) > 1]
 
-        if notes:
+        # Work on a fresh copy so we never mutate the caller's dict in place.
+        requirements: Dict[str, Any] = {
+            "must_haves": list(self._requirements.get("must_haves", [])),
+            "nice_to_haves": list(self._requirements.get("nice_to_haves", [])),
+            "seniority_years": self._requirements.get("seniority_years", 0),
+            "raw_jd": self._requirements.get("raw_jd", ""),
+        }
+
+        notes: List[str] = []
+        if boost_match:
+            skill = boost_match.group(1).strip(" .-")
+            kws = tokens(skill)
+            if kws:
+                requirements["must_haves"] = requirements["must_haves"] + [{
+                    "text": f"{skill} (boosted via refinement)",
+                    "importance": "must_have",
+                    "skill_types": ["technical"],
+                    "keywords": kws,
+                }]
+                notes.append(f"  • Boosted '{skill}' to a must-have")
+
+        if drop_match:
+            skill = drop_match.group(1).strip(" .-")
+            drop_kws = set(tokens(skill))
+            if drop_kws:
+                def _keep(req: Dict[str, Any]) -> bool:
+                    return not (drop_kws & set(req.get("keywords", [])))
+
+                before = len(requirements["must_haves"]) + len(requirements["nice_to_haves"])
+                requirements["must_haves"] = [r for r in requirements["must_haves"] if _keep(r)]
+                requirements["nice_to_haves"] = [r for r in requirements["nice_to_haves"] if _keep(r)]
+                removed = before - (len(requirements["must_haves"]) + len(requirements["nice_to_haves"]))
+                notes.append(f"  • Removed {removed} requirement(s) referencing '{skill}'")
+
+        if not notes:
             return (
-                f"🔄 Criteria updated based on your feedback:\n"
-                + "\n".join(notes)
-                + "\n\nRe-run scoring or ask 'Compare top 3' to see updated rankings."
+                "🔄 Refinement noted, but I couldn't pin down a specific skill. "
+                "Try: 'Prioritize Python over JavaScript' or "
+                "'Remove machine learning from nice-to-haves'."
             )
-        return (
-            "🔄 Refinement noted. Try: 'Prioritize Python over JavaScript' or "
-            "'Remove nice-to-have requirements and focus on must-haves'."
-        )
+
+        # Capture the previous ranking so we can show movement.
+        prev_rank = {s["name"]: i + 1 for i, s in enumerate(self._candidate_scores)}
+
+        # Re-score every candidate against the refined requirements.
+        rescored: List[Dict[str, Any]] = []
+        name_by_id = {s["candidate_id"]: s["name"] for s in self._candidate_scores}
+        for cid, resume_text in self._resumes.items():
+            name = name_by_id.get(cid) or resume_text.strip().split("\n")[0].strip() or cid
+            rescored.append(CandidateScorer.score_candidate(resume_text, requirements, cid, name))
+        rescored.sort(key=lambda x: x["overall_score"], reverse=True)
+        for rank, s in enumerate(rescored, 1):
+            s["ranking_position"] = rank
+
+        # Persist the refined context so subsequent queries stay consistent.
+        self._requirements = requirements
+        self._candidate_scores = rescored
+
+        lines = ["🔄 Criteria updated and candidates re-ranked:"]
+        lines.extend(notes)
+        lines.append("\nUpdated ranking:")
+        for s in rescored[:5]:
+            now = s["ranking_position"]
+            was = prev_rank.get(s["name"])
+            if was is None:
+                move = ""
+            elif was > now:
+                move = f"  (▲ up {was - now})"
+            elif was < now:
+                move = f"  (▼ down {now - was})"
+            else:
+                move = "  (—)"
+            lines.append(f"  {now}. {s['name']} — {s['overall_score']:.1f}%{move}")
+
+        return "\n".join(lines)
 
 
 # ============================================================================

@@ -1,6 +1,16 @@
 # 🚀 Recruitment Matching System - Complete Implementation
 
-An AI-powered recruitment system built with LangGraph that implements intelligent candidate matching with multi-round screening, conversational interfaces, and comprehensive explainability.
+A recruitment matching system built on a **LangGraph workflow** that scores and ranks
+candidates against a job description, with multi-round screening, a conversational
+interface, and detailed match reports.
+
+> **How it works (important):** The scoring, requirement extraction, search, and
+> explanation logic in this project is **deterministic and rule-based** — keyword and
+> regex matching with word-boundary checks, not an LLM. The `RecruitmentMatchingAgent`
+> is built as a LangGraph graph and includes an LLM-ready scaffold (a `ChatAnthropic`
+> client and a `ToolNode`), but the current pipeline does **not** call an LLM, so it
+> runs offline and **does not require an API key**. See
+> [Architecture](#architecture) for how to wire in a live model.
 
 ---
 
@@ -21,11 +31,14 @@ An AI-powered recruitment system built with LangGraph that implements intelligen
 
 This is a comprehensive solution for recruiting that combines:
 
-- **Part A: Agent Architecture** - LangGraph-based intelligent workflow
+- **Part A: Agent Architecture** - LangGraph-based workflow with structured state
 - **Part B: Interactive Features** - Natural language interface with iterative refinement  
-- **Part C: Advanced Capabilities** - Multi-round screening with explainability
+- **Part C: Advanced Capabilities** - Multi-round screening with detailed match reports
 
-The system can process 100+ resumes, rank them intelligently, and provide detailed explanations for each candidate's position in the ranking.
+The system processes a batch of resumes, ranks them with a transparent scoring
+algorithm (must-have / nice-to-have / experience weighting), and produces a
+step-by-step explanation for each candidate's position in the ranking. Because the
+scoring is rule-based, every ranking decision is fully inspectable and reproducible.
 
 ---
 
@@ -47,7 +60,7 @@ Rank Candidates → Generate Report → Human Feedback Loop → END
 
 ✅ **Tools Available to Agent**
 - `extract_requirements(jd)` - Parse must-have vs nice-to-have requirements
-- `search_resumes(query, resumes)` - RAG-style resume search
+- `search_resumes(query, resumes)` - Keyword/TF-IDF-style resume search (a RAG *simulator*; swap in a real vector store for production)
 - `compare_candidates(candidates)` - Head-to-head comparison analysis
 - `generate_interview_questions(candidate)` - Create screening questions
 - `rank_candidates_tool(candidates, requirements)` - Intelligent ranking
@@ -130,25 +143,22 @@ pip install -r requirements.txt
 
 ### Step 2: Install Dependencies
 
-Create `requirements.txt`:
-```txt
-langchain==0.1.0
-langgraph==0.0.1
-langchain-anthropic==0.1.0
-python-docx==0.8.11
-PyPDF2==3.0.1
-aiofiles==23.1.0
-pydantic==2.0.0
-```
-
-Install:
+A `requirements.txt` is already included. Install it with:
 ```bash
 pip install -r requirements.txt
 ```
 
-### Step 3: Configure API Keys
+Core dependencies are `langchain`, `langgraph`, `langchain-anthropic`, `pydantic`
+(all `>=` pinned), plus optional `PyPDF2` / `python-docx` for PDF/DOCX resume
+parsing. See `requirements.txt` for the authoritative list.
+
+### Step 3: Configure API Keys (optional)
+
+The current pipeline is deterministic and **runs without an API key**. You only
+need one if you extend the agent to call a live model (see
+[Architecture](#architecture)):
 ```bash
-# Set your Anthropic API key
+# Optional — only needed once you wire in a live LLM
 export ANTHROPIC_API_KEY="your-api-key-here"
 ```
 
@@ -158,22 +168,28 @@ export ANTHROPIC_API_KEY="your-api-key-here"
 
 ```
 recruitment-matcher/
-├── matching_agent.py          # Part A: LangGraph agent & state
+├── matching_agent.py          # Part A: LangGraph agent, state & conversational interface
 ├── tools.py                   # Part A: Extraction, comparison, scoring tools
-├── utils.py                   # Utilities: File I/O, text parsing, RAG
+├── utils.py                   # Utilities: File I/O, text parsing, RAG simulator
 ├── demo_app.py                # Part B: Interactive CLI demo
-├── web_interface.jsx          # Part B: React web interface
-├── web_interface.css          # Part B: Advanced CSS styling
+├── test_scenarios.py          # 7 end-to-end demonstration scenarios
+├── config_and_examples.py     # Sample JDs/resumes and configuration
+├── web_interface.jsx          # Part B: React component (integrate into your own app)
+├── web_interface.css          # Part B: Styling for the React component
+├── state_machine_diagram.md   # Workflow / state diagram
+├── IMPLEMENTATION_GUIDE.md    # Deep-dive implementation notes
+├── QUICK_REFERENCE.md         # Quick API reference
 ├── requirements.txt           # Dependencies
 └── README.md                  # This file
 
-File Sizes:
-- matching_agent.py: ~500 lines (Complete LangGraph workflow)
-- tools.py: ~700 lines (6+ specialized tools)
-- utils.py: ~600 lines (Utilities and helpers)
-- demo_app.py: ~400 lines (Interactive demo)
-- web_interface.jsx: ~300 lines (React component)
-- web_interface.css: ~650 lines (Production design)
+Approximate sizes (lines):
+- matching_agent.py:  ~795   (LangGraph workflow + ConversationalMatcher)
+- tools.py:           ~625   (extraction, scoring, comparison, reports)
+- utils.py:           ~504   (file I/O, text parsing, RAG simulator)
+- demo_app.py:        ~508   (interactive CLI demo)
+- test_scenarios.py:  ~593   (7 demonstration scenarios)
+- web_interface.jsx:  ~385   (React component)
+- web_interface.css:  ~715   (styling)
 ```
 
 ---
@@ -262,13 +278,13 @@ print(response)  # Returns: Detailed explanation of ranking differences
 
 ### Option 4: Web Interface
 
-```bash
-# Serve the React component (requires Node.js + npm)
-npm install
-npm start
-```
+`web_interface.jsx` and `web_interface.css` are provided as a standalone React
+component, **not a runnable app** — there is no `package.json` or build setup in
+this repo. To use it, drop the component into your own React project (e.g. one
+scaffolded with Vite or Create React App), wire it to a backend that exposes the
+`RecruitmentMatchingAgent` results as JSON, and import the CSS.
 
-The web interface provides:
+Once integrated, the interface provides:
 - Visual candidate ranking with score bars
 - Interactive natural language query builder
 - Multi-round screening visualization
@@ -286,11 +302,16 @@ Main orchestrator class implementing the LangGraph workflow.
 ```python
 class RecruitmentMatchingAgent:
     def __init__(self, model_name: str = "claude-3-5-sonnet-20241022")
-    
-    async def run(self, job_description: str, resume_texts: Dict[str, str]) -> AgentState
-    
+
+    async def run(self, job_description: str,
+                  resume_texts: Dict[str, str],
+                  user_feedback: str = "") -> AgentState
+
     def get_explanation(self, state: AgentState) -> str
 ```
+
+> `model_name` is only used if you wire in a live LLM (the default pipeline never
+> calls it). If you do, consider updating this to a current Claude model id.
 
 **Example:**
 ```python
@@ -358,13 +379,20 @@ class CandidateScorer:
 {
     "candidate_id": "alice",
     "name": "Alice Johnson",
-    "overall_score": 88.5,
-    "must_have_match": 92.0,
-    "nice_to_have_match": 75.0,
-    "strengths": ["Strong Python skills", "5+ years experience"],
-    "gaps": ["Limited ML experience"]
+    "overall_score": 51.7,       # weighted blend, see below
+    "must_have_match": 49.0,
+    "nice_to_have_match": 31.7,
+    "experience_match": 100.0,   # candidate years vs. JD seniority
+    "strengths": ["Strong match for: ..."],
+    "gaps": ["Gap in: ..."]
 }
 ```
+
+**Scoring formula:** `overall = must_have*0.6 + nice_to_have*0.2 + experience*0.2`
+(scaled to 0–100). Keyword matching uses word boundaries, so short tokens like
+`go` or `r` don't produce false matches inside longer words. Scores are absolute
+against the requirements, so a realistic run typically lands in the 30–65% range
+rather than near 100% — the numbers above are real output from the sample data.
 
 ### CandidateComparator
 
@@ -425,24 +453,25 @@ class MatchReportGenerator:
 
 ### Multi-Round Screening
 
-The system implements progressive screening:
+The `multi_round_screening` node runs all three rounds in a single pass, with each
+round narrowing the **survivors** of the previous round (not re-slicing the full
+pool):
 
 **Round 1: Initial Screening**
-- All 100+ resumes → Top 10 candidates
-- Fast scoring algorithm
+- Full candidate pool → top 10
 - Focuses on hard requirements match
 
 **Round 2: Deep Analysis**
-- Top 10 → Top 5 candidates
-- Detailed evaluation of strengths/gaps
-- Interview question generation
-- Detailed match reports
+- Round-1 survivors → top 5
+- Detailed match reports and interview questions (generated in `generate_reports`)
 
 **Round 3: Final Recommendations**
-- Top 5 → Top 3 final candidates
-- Hire/no-hire recommendations
-- Improvement suggestions for borderline cases
-- Executive summary
+- Round-2 survivors → top 3
+- Hire/no-hire verdict per candidate: `STRONG HIRE` (≥85), `GOOD FIT` (≥70),
+  else `CONSIDER`
+
+All three rounds populate state (`initial_screening`, `deep_analysis_results`,
+`final_recommendations`) on every run.
 
 ### Explainability
 
@@ -470,18 +499,30 @@ The system provides multiple levels of explanation:
 
 ### Conversational Refinement
 
-Users can adjust criteria and see immediate re-ranking:
+Refinement queries actually mutate the active requirements, re-score every
+candidate, and persist the refined context so later queries stay consistent. Two
+operations are supported:
+
+- **Boost** (`prioritize`, `focus on`, `add`, `weight`, `more`) — adds the named
+  skill as a new must-have.
+- **Drop** (`remove`, `less`, `deprioritize`, `ignore`, `drop`) — removes
+  requirements referencing the named skill.
 
 ```
-User: "Find candidates with React"
-Agent: Shows candidates with React skills
+User: "Add TypeScript as a must-have requirement"
+Agent: 🔄 Criteria updated and candidates re-ranked:
+         • Boosted 'typescript' to a must-have
+       Updated ranking:
+         1. Carol Williams — 61.2%  (—)
+         2. Alice Johnson  — 48.1%  (▼ down 0)
+         ...
 
-User: "Actually, remove Node.js requirement"
-Agent: Re-ranks candidates, shows ranking changes with explanation
-
-User: "Why did Bob drop in ranking?"
-Agent: Explains that Bob's Node.js was keeping him high, now he's lower
+User: "Remove machine learning from nice-to-haves"
+Agent: Re-scores and shows the new ranking with ▲/▼ movement indicators
 ```
+
+> Note: refinement is applied through `ConversationalMatcher` (which holds the
+> scored context), not through the graph's `refined_criteria` field.
 
 ---
 
@@ -562,15 +603,29 @@ Agent: Explains that Bob's Node.js was keeping him high, now he's lower
 
 ### Tool Integration
 
-Each tool is implemented as a LangChain Tool:
+Each tool is implemented as a LangChain `@tool`:
 - Standardized interface
-- Error handling
-- Async support
-- Integration with agent workflow
+- Error handling (invalid-JSON guards)
+- Async-compatible graph (`ainvoke`)
+
+**Current status:** the graph nodes call the tool/scoring classes directly with
+deterministic logic. The `ChatAnthropic` client (`self.llm`) and `ToolNode`
+(`self.tool_node`) are constructed in `RecruitmentMatchingAgent.__init__` but are
+**not yet wired into the graph** — no LLM call happens during a run.
+
+**To make it a true LLM agent:** bind the tools to the model
+(`self.llm.bind_tools(self.tools)`), route a node's output to the `"tools"` node
+via `add_conditional_edges`, and replace (or augment) the deterministic nodes with
+model calls. Set a low `temperature` (e.g. `0`) for extraction/scoring — the
+current default of `0.7` is only appropriate for generative text.
 
 ---
 
 ## 📊 Sample Output
+
+> The scores below are **illustrative formatting examples**, not output from the
+> current scoring algorithm. Real scores on the sample data land in the ~30–65%
+> range (see [CandidateScorer](#candidatescorer)); the layout is accurate.
 
 ### Candidate Ranking
 ```
@@ -687,17 +742,24 @@ elif state["current_screening_round"] == ScreeningRound.CUSTOM:
 
 ## 📈 Performance & Scalability
 
-- **Handles**: 100+ resumes efficiently
-- **Scoring time**: ~50ms per candidate
-- **Async support**: Handle multiple requests simultaneously
-- **Memory efficient**: Streaming for large datasets
-- **Extensible**: Easy to add new tools and workflows
+- **Handles**: batches of resumes held in memory as a `{id: text}` dict
+- **Fast scoring**: pure Python string/regex matching, no network calls, so a run
+  completes in milliseconds per candidate
+- **Async-compatible**: the graph is invoked via `ainvoke`
+- **Extensible**: add new `@tool` functions or scoring classes without touching the graph
+
+> Note: resumes are loaded fully into memory (no streaming yet), and scoring is
+> single-threaded. For very large pools, batch the input or add a real vector store
+> in place of `RAGSearchSimulator`.
 
 ---
 
 ## 🐛 Troubleshooting
 
 ### API Key Issues
+
+The default pipeline is deterministic and needs **no API key**. If you've wired in
+a live LLM and hit auth errors:
 ```bash
 export ANTHROPIC_API_KEY="your-key"
 # Verify
@@ -742,6 +804,6 @@ For issues or questions:
 
 ---
 
-**Last Updated:** 2024
-**Version:** 1.0
-**Status:** Complete - All 3 parts implemented
+**Last Updated:** 2026-08
+**Version:** 1.1
+**Status:** All 3 parts implemented (deterministic/rule-based; LLM scaffold ready but not yet wired in)

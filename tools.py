@@ -96,7 +96,15 @@ class RequirementExtractor:
         current_section: str = "unknown"  # "must" | "nice" | "other" | "unknown"
 
         for line in lines:
-            stripped = line.strip().rstrip(':').rstrip('(Must Have)').strip()
+            # Strip a trailing "(Must Have)" / "(Nice to Have)" annotation and any
+            # trailing colon. NOTE: str.rstrip() strips a *character set*, not a
+            # suffix, so the old `.rstrip('(Must Have)')` silently ate trailing
+            # letters like the 'a' in "Java". Use an anchored regex instead.
+            stripped = line.strip().rstrip(':').strip()
+            stripped = re.sub(
+                r'\s*\((?:must[\s-]?have|nice[\s-]?to[\s-]?have)\)\s*$',
+                '', stripped, flags=re.IGNORECASE
+            ).strip()
             lower = stripped.lower()
 
             # Detect section header (short line, no leading dash/bullet)
@@ -266,9 +274,18 @@ class CandidateScorer:
         must_have_avg = sum(must_have_matches) / len(must_have_matches) if must_have_matches else 0
         nice_to_have_avg = sum(nice_to_have_matches) / len(nice_to_have_matches) if nice_to_have_matches else 0
         
-        # Must-haves worth 70%, nice-to-haves worth 30%
-        overall_score = (must_have_avg * 0.7 + nice_to_have_avg * 0.3) * 100
-        
+        # Experience match: compare candidate's years against the JD's seniority.
+        experience_match = scorer._score_experience(resume_text, requirements)
+
+        # Blended score: must-haves dominate (60%), then nice-to-haves and
+        # seniority (20% each). Seniority is now an explicit factor rather than
+        # being parsed from the JD and then ignored.
+        overall_score = (
+            must_have_avg * 0.6
+            + nice_to_have_avg * 0.2
+            + experience_match * 0.2
+        ) * 100
+
         # Extract strengths and gaps
         strengths, gaps = scorer._identify_strengths_and_gaps(
             resume_text,
@@ -276,13 +293,14 @@ class CandidateScorer:
             must_have_matches,
             nice_to_have_matches
         )
-        
+
         return {
             "candidate_id": candidate_id,
             "name": candidate_name,
             "overall_score": round(overall_score, 1),
             "must_have_match": round(must_have_avg * 100, 1),
             "nice_to_have_match": round(nice_to_have_avg * 100, 1),
+            "experience_match": round(experience_match * 100, 1),
             "strengths": strengths,
             "gaps": gaps,
             "match_details": {
@@ -290,6 +308,22 @@ class CandidateScorer:
                 "nice_to_have_matches": nice_to_have_matches
             }
         }
+
+    @staticmethod
+    def _score_experience(resume_text: str, requirements: Dict[str, Any]) -> float:
+        """
+        Score the candidate's years of experience against the JD's seniority.
+        Returns 0-1. Neutral (0.7) when the JD specifies no seniority so a
+        missing requirement neither rewards nor heavily punishes candidates.
+        """
+        from utils import TextParser
+
+        required_years = requirements.get("seniority_years", 0) or 0
+        candidate_years = TextParser.extract_years_of_experience(resume_text)
+
+        if required_years <= 0:
+            return 1.0 if candidate_years > 0 else 0.7
+        return min(1.0, candidate_years / required_years)
     
     @staticmethod
     def _calculate_match_strength(resume_text: str, requirement: Dict[str, Any]) -> float:
@@ -300,14 +334,18 @@ class CandidateScorer:
         resume_lower = resume_text.lower()
         req_text = requirement.get("text", "").lower()
         keywords = requirement.get("keywords", [])
-        
-        # Find keyword matches
-        matched_keywords = sum(1 for kw in keywords if kw in resume_lower)
+
+        # Find keyword matches using word boundaries so "go" no longer matches
+        # "governance" and "r" no longer matches every word containing an 'r'.
+        def _present(term: str) -> bool:
+            return re.search(rf'\b{re.escape(term)}\b', resume_lower) is not None
+
+        matched_keywords = sum(1 for kw in keywords if _present(kw))
         keyword_score = matched_keywords / max(len(keywords), 1) if keywords else 0
-        
-        # Find exact or close phrase matches
+
+        # Find exact or close phrase matches (word-boundary, not substring)
         phrase_score = 0
-        if any(phrase in resume_lower for phrase in req_text.split()[:5]):
+        if any(_present(phrase) for phrase in req_text.split()[:5]):
             phrase_score = 0.5
         
         # Weight toward keywords (they're more specific)
@@ -361,7 +399,11 @@ class CandidateComparator:
         """
         if not candidate_scores:
             return {"error": "No candidates to compare"}
-        
+
+        # Rank once, up front, so the "top candidate" reflects actual scores
+        # rather than assuming the caller passed a pre-sorted list.
+        ranked = sorted(candidate_scores, key=lambda x: x["overall_score"], reverse=True)
+
         # Create comparison matrix
         comparison_matrix = {
             "candidates": [],
@@ -369,15 +411,15 @@ class CandidateComparator:
             "must_have_scores": [],
             "nice_to_have_scores": [],
         }
-        
-        for candidate in sorted(candidate_scores, key=lambda x: x["overall_score"], reverse=True):
+
+        for candidate in ranked:
             comparison_matrix["candidates"].append(candidate["name"])
             comparison_matrix["overall_scores"].append(candidate["overall_score"])
             comparison_matrix["must_have_scores"].append(candidate["must_have_match"])
             comparison_matrix["nice_to_have_scores"].append(candidate["nice_to_have_match"])
-        
+
         # Identify winner and runner-ups
-        top_candidate = candidate_scores[0]
+        top_candidate = ranked[0]
         
         comparison_summary = {
             "comparison_matrix": comparison_matrix,
